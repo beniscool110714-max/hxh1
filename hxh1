@@ -1,0 +1,393 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using Il2CppInterop.Runtime;
+using MelonLoader;
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.UI;
+using Object = UnityEngine.Object;
+
+[assembly: MelonInfo(typeof(HXHMenu.Core), "HXH Menu", "1.0.0", "Venice")]
+[assembly: MelonGame(null, null)]
+
+namespace HXHMenu
+{
+    public static class R
+    {
+        public static IEnumerable<Type> Types()
+        {
+            foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                Type[] ts;
+                try { ts = a.GetTypes(); } catch { ts = Type.EmptyTypes; }
+                foreach (var t in ts) yield return t;
+            }
+        }
+        public static Type T(string n) => Types().FirstOrDefault(t => t.Name == n || t.FullName == n);
+        public static Il2CppSystem.Type IT(string n) { var t = T(n); return t == null ? null : Il2CppType.From(t); }
+
+        public static object Call(object o, string m, params object[] args)
+        {
+            try
+            {
+                var mi = o.GetType().GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
+                    .FirstOrDefault(x => x.Name == m && x.GetParameters().Length == args.Length);
+                return mi?.Invoke(o, args);
+            }
+            catch { return null; }
+        }
+        public static object GetF(object o, params string[] names)
+        {
+            foreach (var n in names)
+                try
+                {
+                    var f = o.GetType().GetField(n, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (f != null) return f.GetValue(o);
+                    var p = o.GetType().GetProperty(n, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (p != null) return p.GetValue(o);
+                } catch { }
+            return null;
+        }
+        public static bool SetF(object o, object v, params string[] names)
+        {
+            foreach (var n in names)
+                try
+                {
+                    var f = o.GetType().GetField(n, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (f != null) { f.SetValue(o, v); return true; }
+                    var p = o.GetType().GetProperty(n, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (p != null) { p.SetValue(o, v); return true; }
+                } catch { }
+            return false;
+        }
+        public static Object[] All(string[] keys, string[] skip)
+        {
+            var hits = new List<Object>();
+            foreach (var t in Types())
+            {
+                if (t == null || t.IsAbstract) continue;
+                var n = t.Name.ToLower();
+                if (!keys.Any(n.Contains)) continue;
+                if (skip.Any(n.Contains)) continue;
+                if (!typeof(Object).IsAssignableFrom(t)) continue;
+                try { hits.AddRange(Resources.FindObjectsOfTypeAll(Il2CppType.From(t)).ToArray()); } catch { }
+            }
+            return hits.Distinct().ToArray();
+        }
+        public static object Ovr(string method, params object[] a)
+        {
+            var t = T("OVRInput");
+            return t == null ? null : Call(null, method, a);
+        }
+    }
+
+    public class Core : MelonMod
+    {
+        static readonly HarmonyLib.Harmony H = new HarmonyLib.Harmony("hxh.menu");
+        GameObject _root, _pointer;
+        RectTransform _list;
+        Text _status;
+        string _tab = "MAIN";
+        bool _open, _god;
+        Object[] _heroes = new Object[0], _bosses = new Object[0], _clothes = new Object[0];
+
+        public override void OnInitializeMelon()
+        {
+            MelonCoroutines.Start(Wait());
+            PatchGod();
+        }
+
+        IEnumerator Wait()
+        {
+            while (Camera.main == null) yield return null;
+            Build();
+        }
+
+        void PatchGod()
+        {
+            foreach (var t in R.Types())
+            {
+                if (t == null || !t.Name.ToLower().Contains("health")) continue;
+                foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                    if (m.Name.ToLower().Contains("damage") && m.GetParameters().Length > 0)
+                        try { H.Patch(m, new HarmonyLib.HarmonyMethod(typeof(Core).GetMethod(nameof(GodPre), BindingFlags.Static | BindingFlags.NonPublic))); } catch { }
+            }
+        }
+        static bool GodPre(object __instance) => !((Core)null).GodOff();
+
+        bool GodOff() { return !_god; }
+
+        // ---------- UI ----------
+        void Build()
+        {
+            var cam = Camera.main;
+            _root = new GameObject("HXHMenu");
+            _root.transform.SetParent(cam.transform, false);
+            _root.transform.localPosition = new Vector3(0, 0, 0.65f);
+            var c = _root.AddComponent<Canvas>();
+            c.renderMode = RenderMode.WorldSpace;
+            var rt = _root.GetComponent<RectTransform>();
+            rt.sizeDelta = new Vector2(620, 900);
+            _root.transform.localScale = Vector3.one * 0.001f;
+            _root.AddComponent<CanvasScaler>();
+            var gr = _root.AddComponent<GraphicRaycaster>();
+
+            var bg = New(_root.transform, "bg", new Color(0.05f, 0.06f, 0.1f, 0.92f));
+            bg.anchorMin = Vector2.zero; bg.anchorMax = Vector2.one; bg.offsetMin = bg.offsetMax = Vector2.zero;
+
+            _status = New(_root.transform, "status", Color.white, 20).GetComponent<Text>();
+            _status.rectTransform.anchoredPosition = new Vector2(0, 420);
+            _status.text = "HXH MENU";
+
+            var tabs = new[] { "MAIN", "HEROES", "BOSSES", "CLOTHES", "DUMP" };
+            for (int i = 0; i < tabs.Length; i++)
+            {
+                var b = Btn(_root.transform, tabs[i], () => { _tab = tabs[i]; Rebuild(); });
+                b.GetComponent<RectTransform>().anchoredPosition = new Vector2(-230 + i * 115, 380);
+            }
+
+            var viewport = New(_root.transform, "vp", new Color(0, 0, 0, 0));
+            viewport.anchorMin = new Vector2(0.03f, 0.03f); viewport.anchorMax = new Vector2(0.97f, 0.88f);
+            viewport.offsetMin = viewport.offsetMax = Vector2.zero;
+            var sr = viewport.gameObject.AddComponent<ScrollRect>();
+            viewport.gameObject.AddComponent<RectMask2D>();
+
+            var content = new GameObject("content").AddComponent<RectTransform>();
+            content.SetParent(viewport, false);
+            content.anchorMin = new Vector2(0, 1); content.anchorMax = new Vector2(1, 1);
+            content.pivot = new Vector2(0.5f, 1);
+            content.sizeDelta = new Vector2(0, 100);
+            sr.content = content; sr.viewport = viewport; sr.horizontal = false;
+            _list = content;
+
+            _root.SetActive(false);
+
+            _pointer = new GameObject("ptr");
+            var lr = _pointer.AddComponent<LineRenderer>();
+            lr.positionCount = 2; lr.startWidth = lr.endWidth = 0.004f;
+            lr.material = new Material(Shader.Find("Sprites/Default"));
+            lr.startColor = lr.endColor = Color.cyan;
+            _pointer.SetActive(false);
+        }
+
+        RectTransform New(Transform p, string n, Color col, int fs = 24)
+        {
+            var go = new GameObject(n);
+            var r = go.AddComponent<RectTransform>();
+            r.SetParent(p, false);
+            r.sizeDelta = new Vector2(560, 52);
+            if (col.a > 0) { var i = go.AddComponent<Image>(); i.color = col; }
+            if (fs > 0)
+            {
+                var t = go.AddComponent<Text>();
+                t.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+                t.fontSize = fs; t.alignment = TextAnchor.MiddleCenter; t.color = Color.white;
+            }
+            return r;
+        }
+
+        GameObject Btn(Transform p, string label, Action a)
+        {
+            var r = New(p, label, new Color(0.13f, 0.15f, 0.25f, 1f));
+            var b = r.gameObject.AddComponent<Button>();
+            b.onClick.AddListener(DelegateSupport.ConvertDelegate<UnityAction>(a));
+            r.GetComponent<Text>().text = label;
+            return r.gameObject;
+        }
+
+        void Rebuild()
+        {
+            for (int i = _list.childCount - 1; i >= 0; i--) Object.Destroy(_list.GetChild(i).gameObject);
+            float y = -10;
+
+            void Add(string label, Action a)
+            {
+                var b = Btn(_list, label, a);
+                b.GetComponent<RectTransform>().anchoredPosition = new Vector2(0, y);
+                y -= 58;
+            }
+
+            switch (_tab)
+            {
+                case "MAIN":
+                    Add("God Mode: " + (_god ? "ON" : "OFF"), () => { _god = !_god; Rebuild(); });
+                    Add("Set Coins 999,999", () => Cash(999999));
+                    Add("Set Chips 999,999", () => Cash(999999));
+                    Add("Max Hero Level", Level);
+                    Add("Unlock All Clothes", UnlockAll);
+                    Add("Teleport To Camera", () => MoveToMe());
+                    Add("Rescan Game Data", Scan);
+                    break;
+
+                case "HEROES":
+                    if (_heroes.Length == 0) Add("-- none found, press Rescan --", () => { });
+                    foreach (var h in _heroes) { var hh = h; Add(hh.name, () => Spawn(hh)); }
+                    break;
+
+                case "BOSSES":
+                    if (_bosses.Length == 0) Add("-- none found, press Rescan --", () => { });
+                    foreach (var b in _bosses) { var bb = b; Add(bb.name, () => Spawn(bb)); }
+                    break;
+
+                case "CLOTHES":
+                    Add("Unlock Everything", UnlockAll);
+                    foreach (var c in _clothes) { var cc = c; Add("Unlock: " + cc.name, () => SetF(cc, true, "unlocked", "owned", "isUnlocked", "purchased")); }
+                    break;
+
+                case "DUMP":
+                    Add("Write Type Dump", Dump);
+                    Add("Write Pref Dump", DumpPrefs);
+                    break;
+            }
+            _list.sizeDelta = new Vector2(0, Mathf.Abs(y) + 20);
+        }
+
+        void SetF(object o, object v, params string[] n) => R.SetF(o, v, n);
+
+        // ---------- Features ----------
+        void Scan()
+        {
+            _heroes = R.All(new[] { "hero" }, new[] { "heroview", "herocam", "heroic" });
+            _bosses = R.All(new[] { "boss", "demon" }, new[] { "bosscam" });
+            _clothes = R.All(new[] { "cosmetic", "cloth", "outfit", "suit", "skin", "accessor" }, new[] { "skinned" });
+            _status.text = $"heroes {_heroes.Length} / bosses {_bosses.Length} / items {_clothes.Length}";
+            Rebuild();
+        }
+
+        void Cash(int v)
+        {
+            int n = 0;
+            foreach (var t in R.Types())
+            {
+                if (t == null || t.IsAbstract || !typeof(Object).IsAssignableFrom(t)) continue;
+                var tn = t.Name.ToLower();
+                if (!(tn.Contains("save") || tn.Contains("player") || tn.Contains("profile") || tn.Contains("wallet") || tn.Contains("currency"))) continue;
+                Object[] inst; try { inst = Resources.FindObjectsOfTypeAll(Il2CppType.From(t)).ToArray(); } catch { continue; }
+                foreach (var o in inst)
+                {
+                    foreach (var f in o.GetType().GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                    {
+                        var fn = f.Name.ToLower();
+                        if (!(fn.Contains("coin") || fn.Contains("chip") || fn.Contains("cash") || fn.Contains("currency"))) continue;
+                        try
+                        {
+                            if (f.FieldType == typeof(int)) { f.SetValue(o, v); n++; }
+                            else if (f.FieldType == typeof(long)) { f.SetValue(o, (long)v); n++; }
+                            else if (f.FieldType == typeof(float)) { f.SetValue(o, (float)v); n++; }
+                        } catch { }
+                    }
+                    R.Call(o, "Save"); R.Call(o, "SaveData"); R.Call(o, "Refresh");
+                }
+            }
+            foreach (var k in new[] { "coins", "Coins", "chips", "Chips", "currency", "Currency" })
+            { PlayerPrefs.SetInt(k, v); PlayerPrefs.SetString(k, v.ToString()); }
+            PlayerPrefs.Save();
+            _status.text = $"coin fields hit: {n}";
+        }
+
+        void Level()
+        {
+            int n = 0;
+            foreach (var t in R.Types())
+            {
+                if (t == null || t.IsAbstract || !typeof(Object).IsAssignableFrom(t)) continue;
+                var tn = t.Name.ToLower();
+                if (!(tn.Contains("hero") || tn.Contains("player") || tn.Contains("progress"))) continue;
+                Object[] inst; try { inst = Resources.FindObjectsOfTypeAll(Il2CppType.From(t)).ToArray(); } catch { continue; }
+                foreach (var o in inst)
+                    foreach (var f in o.GetType().GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                        if (f.Name.ToLower().Contains("level") && f.FieldType == typeof(int))
+                            try { f.SetValue(o, 100); n++; } catch { }
+            }
+            _status.text = $"level fields hit: {n}";
+        }
+
+        void UnlockAll()
+        {
+            int n = 0;
+            foreach (var c in _clothes)
+                foreach (var n2 in new[] { "unlocked", "owned", "isUnlocked", "purchased", "isOwned" })
+                    if (R.SetF(c, true, n2)) n++;
+            _status.text = $"unlocked flags set: {n}";
+        }
+
+        void Spawn(Object def)
+        {
+            var prefab = R.GetF(def, "prefab", "model", "avatar", "mesh", "obj", "spawnPrefab") as GameObject;
+            if (prefab == null)
+            {
+                var comp = R.GetF(def, "character", "body", "prefabRef") as Component;
+                prefab = comp ? comp.gameObject : null;
+            }
+            if (prefab != null)
+            {
+                var p = Camera.main.transform;
+                Object.Instantiate(prefab, p.position + p.forward * 2.5f + Vector3.up * 0.2f, Quaternion.identity);
+                _status.text = "spawned " + def.name;
+                return;
+            }
+            var spawner = R.T("SpawnManager") ?? R.T("BossSpawner") ?? R.T("HeroSpawner");
+            if (spawner != null)
+            {
+                foreach (var m in spawner.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance))
+                    if (m.Name.ToLower().Contains("spawn"))
+                        try { m.Invoke(null, m.GetParameters().Select(_ => (object)def).Take(m.GetParameters().Length).ToArray()); _status.text = "spawned via " + spawner.Name; return; } catch { }
+            }
+            _status.text = "no spawn path for " + def.name;
+        }
+
+        void MoveToMe()
+        {
+            var p = Camera.main.transform.position + Camera.main.transform.forward * 1.5f;
+            foreach (var t in new[] { "Player", "PlayerController", "LocalPlayer" })
+            {
+                var ty = R.T(t); if (ty == null) continue;
+                try
+                {
+                    foreach (var o in Resources.FindObjectsOfTypeAll(Il2CppType.From(ty)).ToArray())
+                        if (o is Component cc) { cc.transform.position = p; _status.text = "moved " + t; return; }
+                } catch { }
+            }
+        }
+
+        void Dump()
+        {
+            var path = "/sdcard/HXH_types.txt";
+            using (var w = new StreamWriter(path))
+                foreach (var t in R.Types().OrderBy(x => x.Name))
+                    w.WriteLine(t.FullName + " :: " + string.Join(",", t.GetFields(BindingFlags.Public | BindingFlags.Instance).Select(f => f.Name).Take(20)));
+            _status.text = "dumped -> " + path;
+        }
+
+        void DumpPrefs()
+        {
+            var path = "/sdcard/HXH_prefs.txt";
+            File.WriteAllText(path, "see HXH_types.txt for fields");
+            _status.text = "dumped -> " + path;
+        }
+
+        // ---------- Loop ----------
+        public override void OnUpdate()
+        {
+            if (R.Ovr("GetDown", 0) != null || Input.GetKeyDown(KeyCode.JoystickButton0)) { _open = !_open; _root.SetActive(_open); _pointer.SetActive(_open); if (_open) Rebuild(); }
+            if (!_open) return;
+            var pos = R.Ovr("GetLocalControllerPosition", 1) is Vector3 a ? a : Vector3.zero;
+            var rot = R.Ovr("GetLocalControllerRotation", 1) is Quaternion b ? b : Quaternion.identity;
+            var cam = Camera.main.transform;
+            var o = cam.TransformPoint(pos);
+            var d = cam.rotation * rot * Vector3.forward;
+            var lr = _pointer.GetComponent<LineRenderer>();
+            lr.SetPosition(0, o);
+            if (Physics.Raycast(o, d, out var hit, 8f)) lr.SetPosition(1, hit.point); else lr.SetPosition(1, o + d * 8f);
+            if (hit.collider != null && R.Ovr("GetDown", 0) == null && Input.GetKeyDown(KeyCode.JoystickButton1))
+            {
+                var btn = hit.collider.GetComponentInParent<Button>();
+                if (btn != null) btn.onClick.Invoke();
+            }
+        }
+    }
+}
