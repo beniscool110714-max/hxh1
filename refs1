@@ -1,0 +1,13 @@
+refs/
+  Assembly-CSharp.dll
+  Il2Cppmscorlib.dll
+  Il2CppInterop.Runtime.dll
+  MelonLoader.dll
+  0Harmony.dll
+  UnityEngine.CoreModule.dll
+  UnityEngine.UIModule.dll
+  UnityEngine.IMGUIModule.dll
+Mod.cs
+HXHMenu.csproj
+.gitignore
+.github/workflows/build.yml
